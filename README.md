@@ -1,59 +1,66 @@
 # Undervisited Radar
 
+A forecaster that reads one snapshot of Roblox game records and ranks the
+small games — under 25,000 total visits — most likely to pass 100,000
+visits within the next 30 days, likeliest first.
+
+Built for the bounty [Undervisited Radar: Rank the Next Roblox
+Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
+
 [![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4][bounty-badge-v4]](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/4orky/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/4orky/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-An entry for the [Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) bounty.
-
-Each snapshot holds a few hundred small Roblox games with their total
-visits and the last 14 days of daily visits. The program picks the games
-under 25,000 total visits most likely to pass 100,000 visits within the
-next 30 days, and ranks them most likely first — at most ten picks, and
-an empty list when nothing in the snapshot earns a pick.
-
 ## How it works
 
-- **Spike cleaning.** A single viral day can make a flat game look like
-  a rocket. Up to three passes drop any day that is both more than four
-  times the median of the kept positive days and above 200 visits, so
-  one-day spikes never drive the forecast.
+Each game is scored on its own 14-day history, then the shortlist is cut
+by a bar that moves with the week:
+
+- **Spike cleaning.** A single viral day can make a flat game look like a
+  rocket. Up to three passes drop any day above 4× the median of the
+  kept positive days (and above 200 visits), so the trend that remains is
+  the game's real level, not one lucky day.
 - **Robust log-linear fit.** The last ten kept, positive days are fitted
-  on a log scale by least squares, giving a daily growth rate and a
-  current level. Games with fewer than five active days, or with a flat
-  or falling trend, are passed over.
-- **Geometric projection.** The fitted level is grown day by day for 30
-  days — daily growth capped at 25%, and the daily level capped at 15x
-  its starting value — and the projected total is compared against the
-  visits still needed to reach 100,000. Near-launch games with almost no
-  history get a modest assumed 10% daily growth instead of a fitted one.
-- **Threshold gate.** Only games whose projected 30-day total is at
-  least 1.7x the visits they still need make the list, ordered by that
-  ratio, best first.
-- **Quiet-week raised bar.** The platform's mood is read from the
-  snapshot itself: when the median fitted slope across eligible games is
-  below -0.015 and fewer than 35% of them are growing, the whole week is
-  drifting down and the gate rises to 2.0x, so weak candidates stay out
-  instead of filling the list.
-- **Fading-spike guard.** When spikes were cleaned and the last three
-  kept days sit well below the fitted level and are themselves falling
-  steeply, the projection restarts from their median instead of trusting
-  the inflated fit.
-- **What is ignored on purpose.** Names, creators, favorites and
-  session length carry no signal in the simulation, so the ranking reads
-  only total visits and the daily series — a game is judged purely on
-  whether its recent traffic, cleaned of spikes, can credibly carry it
-  to 100,000.
+  on a log scale by least squares. Working in logs keeps early, small
+  days from being drowned out by later, larger ones, and the fit gives
+  both a level (where the game sits now) and a slope (how fast it is
+  growing).
+- **Geometric projection.** The fitted level is grown forward 30 days at
+  the fitted daily rate, capped at 25% a day and at 15× the starting
+  level, so a hot streak cannot compound into fantasy numbers. A game
+  whose recent days are falling after a spike gets its level pulled back
+  to its recent median before projecting. A brand-new launch with too
+  little history to fit a slope at all is projected at a flat 10% a day
+  instead of being thrown away — new games are exactly the ones this
+  radar is for.
+- **Threshold gate.** The projection is divided by the visits the game
+  still needs — (100,000 − visits) / 30 per day — so the score is the
+  share of the remaining road the game is projected to cover. Only games
+  scoring at least 1.7 make the list, best ratio first, at most ten.
+- **Quiet-week raised bar.** When the platform as a whole is drifting
+  down — the median fitted slope across eligible games is negative and
+  few games are growing at all — the bar rises to 2.0, because in a down
+  week a middling projection is much less likely to come true. In a
+  quiet week the list may come back empty, and an empty list is the
+  right answer when nothing is really breaking out.
+
+## Fields deliberately not used
+
+The ranking reads only `visits` and `daily_visits`. Names and creators
+are drawn at random and carry no signal; favorites and average session
+length are noisy proxies for staying power that did not separate the
+games that broke out from the ones that did not. Leaving them out keeps
+the forecaster from chasing stories the numbers do not support.
 
 ## Verification
 
-Checked locally against the kit's 13 public examples (the brief's
-example plus 12 practice snapshots):
+Checked locally on the 13 public examples (the brief's example plus the
+12 practice snapshots) against the kit's reference outputs:
 
-- **13/13 pass their dev bar** (ex1 at 1.0, practice weeks at 0.4)
-- **Total score 9.42 / 13** under the bounty scoring formula
-- Output is byte-identical to the expected outputs, and two runs
-  produce byte-identical results
+- **13/13 pass the dev bar** (ex1 at 1.0, the practice cases at 0.4),
+  outputs byte-identical to the expected files.
+- **Total score 9.42/13** under the bounty scoring formula.
+- Two runs produce byte-identical output.
 
 ## Usage
 
@@ -61,10 +68,11 @@ example plus 12 practice snapshots):
 python3 main.py
 ```
 
-The program reads each snapshot from `/input/<id>.in` and writes its
-answer to `/output/<id>.out` (directories overridable with the
-`MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` environment variables, or
-by passing input files as arguments). It uses only the Python standard
-library, makes no network calls, and is fully deterministic.
+Reads each snapshot from `/input/<id>.in` (or `$MAKEFUN_INPUT_DIR`, or
+input files named on the command line) and writes
+`/output/<id>.out` (or `$MAKEFUN_OUTPUT_DIR`) as
+`{"ranked": ["g123", ...]}` plus a newline. Standard library only, no
+network, fully deterministic — the same input always yields the same
+bytes.
 
 [bounty-badge-v4]: https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg

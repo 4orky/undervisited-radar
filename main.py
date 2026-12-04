@@ -1,14 +1,15 @@
+#!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot of game records per input file and writes a ranked
-shortlist (at most ten ids) of the under-25k-visit games most likely to
-pass 100,000 total visits within the 30 days after the snapshot.
+Reads one snapshot of Roblox game records per input file and writes the
+ids of the under-25k-visit games most likely to reach 100,000 visits
+within the next 30 days, likeliest first (at most ten).
 
-Method, in brief: clean one-day spikes out of each game's 14-day history,
-fit a robust log-linear trend to the recent kept days, project that trend
-geometrically for 30 days with a cap, and keep only the games whose
-projected total clears the visits still needed to reach the target. When
-the whole platform is drifting down, the acceptance bar is raised.
+Method, in one line: clean one-day spikes out of each game's 14-day
+history, fit a robust log-linear trend to the recent window, project it
+geometrically for 30 days, and keep only the games whose projected
+30-day total clears the bar -- a bar that rises when the whole
+platform is in a down week.
 
 Standard library only, no network, fully deterministic.
 """
@@ -17,47 +18,58 @@ import glob
 import json
 import math
 import os
-import statistics
 import sys
 
-# --- Tunables -------------------------------------------------------------
+TARGET_VISITS = 100000
+ELIGIBLE_MAX_VISITS = 25000
+HORIZON_DAYS = 30
+FIT_WINDOW = 10
+SPIKE_FACTOR = 4.0
+SPIKE_MIN = 200
+SLOPE_CAP = 0.25
+LEVEL_CAP_MULT = 15.0
+LAUNCH_GROWTH = 0.10
+PICK_RATIO = 1.7
+QUIET_PICK_RATIO = 2.0
+MIN_NONZERO_DAYS = 5
+QUIET_MEDIAN_SLOPE = -0.015
+QUIET_GROWING_SHARE = 0.35
 
-TARGET_VISITS = 100000          # breakout line
-HORIZON_DAYS = 30               # days after the snapshot to project
-FIT_WINDOW = 10                 # only the last 10 days feed the trend fit
-SPIKE_FACTOR = 4.0              # a day counts as a spike above this x median
-SPIKE_MIN = 200                 # ... and above this many visits in a day
-SLOPE_CAP = 0.25                # fastest daily growth the projection allows
-LEVEL_CAP_MULT = 15.0           # projected daily level never exceeds base x this
-LAUNCH_GROWTH = 0.10            # assumed daily growth for near-launch games
-PICK_RATIO = 1.7                # projected/needed ratio needed to pick a game
-QUIET_PICK_RATIO = 2.0          # ... raised when the platform is drifting down
-MIN_NONZERO_DAYS = 5            # games with fewer active days carry no signal
-QUIET_MEDIAN_SLOPE = -0.015     # platform median slope below this = quiet week
-QUIET_GROWING_SHARE = 0.35      # ... and fewer growers than this share
-ELIGIBLE_VISITS = 25000         # a game is eligible only below this total
-SPIKE_ROUNDS = 3                # most passes the spike cleaner makes
+
+def _median(values):
+    """Median of a non-empty sequence; 0.0 for an empty one."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def clean_spikes(daily):
-    """Flag the days to keep after stripping one-day spikes.
+    """Drop one-day blowouts so a single viral day cannot fake a trend.
 
-    Repeats up to three passes: each pass takes the median of the kept
-    positive days and drops any kept day that is both more than four
-    times that median and above 200 visits. Stops early when a pass
-    drops nothing, or when fewer than four positive days remain.
-    Returns a list of booleans, one per day, in the original order.
+    Up to three passes: each pass takes the median of the kept positive
+    days and drops any kept day above 4x that median (and above 200).
+    Stops early when a pass drops nothing or fewer than four positive
+    days remain. Returns a list of booleans, one per day.
     """
     keep = [True] * len(daily)
-    for _ in range(SPIKE_ROUNDS):
-        positives = [daily[i] for i in range(len(daily)) if keep[i] and daily[i] > 0]
+    for _ in range(3):
+        positives = [daily[i] for i in range(len(daily))
+                     if keep[i] and daily[i] > 0]
         if len(positives) < 4:
             break
-        middle = statistics.median(positives)
-        cutoff = SPIKE_FACTOR * max(middle, 1)
+        centre = _median(positives)
         changed = False
         for i in range(len(daily)):
-            if keep[i] and daily[i] > cutoff and daily[i] > SPIKE_MIN:
+            if (keep[i] and daily[i] > SPIKE_FACTOR * max(centre, 1)
+                    and daily[i] > SPIKE_MIN):
                 keep[i] = False
                 changed = True
         if not changed:
@@ -66,80 +78,69 @@ def clean_spikes(daily):
 
 
 def log_fit(xs, ys):
-    """Least-squares straight line through (xs, ys); returns (intercept, slope).
+    """Least-squares line through (xs, ys); (intercept, slope).
 
-    Fewer than two points gives (None, None); a zero denominator (all xs
-    identical) gives (mean of ys, 0.0).
+    Fewer than two points -> (None, None); a zero denominator (all xs
+    equal) -> (mean of ys, 0.0).
     """
-    n = len(xs)
-    if n < 2:
+    if len(xs) < 2:
         return None, None
-    sum_x = sum(xs)
-    sum_y = sum(ys)
-    sum_xx = sum(x * x for x in xs)
-    sum_xy = sum(x * y for x, y in zip(xs, ys))
-    denom = n * sum_xx - sum_x * sum_x
+    n = len(xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    denom = sum((x - mean_x) ** 2 for x in xs)
     if denom == 0:
-        return sum_y / n, 0.0
-    slope = (n * sum_xy - sum_x * sum_y) / denom
-    intercept = (sum_y - slope * sum_x) / n
-    return intercept, slope
+        return mean_y, 0.0
+    slope = sum((x - mean_x) * (y - mean_y)
+                for x, y in zip(xs, ys)) / denom
+    return mean_y - slope * mean_x, slope
 
 
 def _recent_fit(daily, keep):
-    """Fit the log trend over the recent kept positive days.
+    """Log-linear fit over the last FIT_WINDOW kept positive days.
 
-    Returns (intercept, slope, kept_recent_values) where the last item is
-    the values of the three most recent kept days, newest first.
+    Returns (intercept, slope) with x = the day index inside the full
+    14-day series, y = log(daily visits).
     """
     n = len(daily)
     xs = []
     ys = []
-    for i in range(n):
-        if i >= n - FIT_WINDOW and keep[i] and daily[i] > 0:
+    for i in range(max(0, n - FIT_WINDOW), n):
+        if keep[i] and daily[i] > 0:
             xs.append(i)
             ys.append(math.log(daily[i]))
-    intercept, slope = log_fit(xs, ys)
-    recent = []
-    for i in range(n - 1, -1, -1):
-        if keep[i]:
-            recent.append(daily[i])
-            if len(recent) == 3:
-                break
-    return intercept, slope, recent
-
-
-def _nonzero_days(daily):
-    return sum(1 for v in daily if v > 0)
+    return log_fit(xs, ys)
 
 
 def game_ratio(game):
-    """Projected 30-day visits divided by the visits still needed.
+    """Projected 30-day visits over the visits still needed to break out.
 
-    0.0 means the game shows no credible path to the target: ineligible,
-    too little history, flat or falling, or projected short of the line.
+    A game breaks out at 100,000 visits, so the ratio is the projected
+    30-day total divided by (100,000 - visits). Games that cannot
+    plausibly get there score 0.0.
     """
     visits = game.get("visits")
     daily = game.get("daily_visits")
-    if not isinstance(visits, (int, float)) or isinstance(visits, bool):
-        return 0.0
-    if visits >= ELIGIBLE_VISITS:
+    if not _is_number(visits) or visits >= ELIGIBLE_MAX_VISITS:
         return 0.0
     if not isinstance(daily, list) or not daily:
         return 0.0
-    nonzero = _nonzero_days(daily)
-    if nonzero < MIN_NONZERO_DAYS:
+    nonzero_days = sum(1 for v in daily
+                       if _is_number(v) and v > 0)
+    if nonzero_days < MIN_NONZERO_DAYS:
         return 0.0
 
-    n = len(daily)
     keep = clean_spikes(daily)
-    intercept, slope, recent = _recent_fit(daily, keep)
-    med3 = statistics.median(recent) if recent else 0
+    n = len(daily)
+    intercept, slope = _recent_fit(daily, keep)
+
+    kept_tail = [daily[i] for i in range(n - 1, -1, -1) if keep[i]][:3]
+    med3 = _median(kept_tail)
+
     if intercept is None:
         return 0.0
-
     base = math.exp(intercept + slope * (n - 1))
-    if nonzero <= 2:
+    if nonzero_days <= 2:
         base = max(base, med3)
         growth = LAUNCH_GROWTH
     elif slope <= 0:
@@ -152,9 +153,8 @@ def game_ratio(game):
     if not all(keep):
         last3 = [daily[i] for i in range(n) if keep[i]][-3:]
         if len(last3) == 3 and med3 < 0.7 * base and all(v > 0 for v in last3):
-            _, recent_slope = log_fit(
-                [0, 1, 2], [math.log(v) for v in last3]
-            )
+            _, recent_slope = log_fit([0, 1, 2],
+                                      [math.log(v) for v in last3])
             if recent_slope is not None and recent_slope <= -0.15:
                 base = med3
 
@@ -163,9 +163,10 @@ def game_ratio(game):
         return 0.0
     total = 0.0
     current = base
-    for t in range(HORIZON_DAYS):
-        if t > 0:
-            current = min(current * (1 + growth), base * LEVEL_CAP_MULT)
+    for day in range(HORIZON_DAYS):
+        if day > 0:
+            current = min(current * (1.0 + growth),
+                          base * LEVEL_CAP_MULT)
         total += current
     return total / (needed * HORIZON_DAYS)
 
@@ -173,35 +174,34 @@ def game_ratio(game):
 def platform_quiet(games):
     """True when the platform as a whole is drifting down this week.
 
-    Fits the same log trend for every eligible game with enough active
-    days; quiet means the median slope is below -0.015 while fewer than
-    35% of those games are growing at all. Needs at least ten slopes
-    to say anything.
+    Fits every eligible game with enough history and looks at the
+    median slope and the share of games still growing: a down week has
+    a negative median slope and few growers.
     """
     slopes = []
     for game in games:
+        if not isinstance(game, dict):
+            continue
         visits = game.get("visits")
         daily = game.get("daily_visits")
-        if not isinstance(visits, (int, float)) or isinstance(visits, bool):
-            continue
-        if visits >= ELIGIBLE_VISITS:
+        if not _is_number(visits) or visits >= ELIGIBLE_MAX_VISITS:
             continue
         if not isinstance(daily, list) or not daily:
             continue
-        if _nonzero_days(daily) < MIN_NONZERO_DAYS:
+        if sum(1 for v in daily if _is_number(v) and v > 0) < MIN_NONZERO_DAYS:
             continue
-        keep = clean_spikes(daily)
-        _, slope, _ = _recent_fit(daily, keep)
+        _, slope = _recent_fit(daily, clean_spikes(daily))
         if slope is not None:
             slopes.append(slope)
     if len(slopes) < 10:
         return False
     growing = sum(1 for s in slopes if s > 0) / len(slopes)
-    return statistics.median(slopes) < QUIET_MEDIAN_SLOPE and growing < QUIET_GROWING_SHARE
+    return (_median(slopes) < QUIET_MEDIAN_SLOPE
+            and growing < QUIET_GROWING_SHARE)
 
 
 def rank_games(games):
-    """Rank eligible games by projected-to-needed ratio, best first."""
+    """Rank the eligible games by projected breakout ratio, best first."""
     if not isinstance(games, list):
         return []
     bar = QUIET_PICK_RATIO if platform_quiet(games) else PICK_RATIO
@@ -214,35 +214,30 @@ def rank_games(games):
         if not isinstance(gid, str) or gid in seen:
             continue
         visits = game.get("visits")
-        if not isinstance(visits, (int, float)) or isinstance(visits, bool):
+        if not _is_number(visits) or visits >= ELIGIBLE_MAX_VISITS:
             continue
-        if visits >= ELIGIBLE_VISITS:
-            continue
-        # Only an id that clears the eligibility gates claims its slot, so
-        # a malformed or ineligible first copy can never shadow a good
-        # later record carrying the same id.
         seen.add(gid)
         ratio = game_ratio(game)
         if ratio >= bar:
             scored.append((ratio, gid))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored.sort(key=lambda pick: (-pick[0], pick[1]))
     return [gid for _, gid in scored[:10]]
 
 
-def process_file(in_path, out_path):
-    """Read one snapshot, rank it, write the answer file."""
+def process_file(input_path, output_path):
+    """Read one snapshot, rank it, write {"ranked": [...]} + newline."""
     try:
-        with open(in_path, "r", encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    ranked = rank_games(data.get("games") if isinstance(data.get("games"), list) else [])
-    out_dir = os.path.dirname(out_path)
+        with open(input_path, encoding="utf-8-sig") as handle:
+            snapshot = json.load(handle)
+    except Exception:
+        snapshot = {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    ranked = rank_games(snapshot.get("games", []))
+    out_dir = os.path.dirname(output_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as handle:
+    with open(output_path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps({"ranked": ranked}) + "\n")
 
 
@@ -253,14 +248,16 @@ def main(argv):
         input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
         inputs = sorted(glob.glob(os.path.join(input_dir, "*.in")))
         if not inputs:
-            inputs = sorted(glob.glob(os.path.join("input", "*.in")))
+            inputs = sorted(glob.glob("input/*.in"))
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    for in_path in inputs:
-        stem = os.path.basename(in_path)
+    for input_path in inputs:
+        stem = os.path.basename(input_path)
         if stem.endswith(".in"):
             stem = stem[:-3]
-        process_file(in_path, os.path.join(output_dir, stem + ".out"))
+        process_file(input_path,
+                     os.path.join(output_dir, stem + ".out"))
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    sys.exit(main(sys.argv))
